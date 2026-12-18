@@ -20,7 +20,7 @@ regex = "1"
 maud = "0.28"
 mail-parser = "0.11"
 mail-builder = { version = "2.0", default-features = false }
-hmac = "0.12"
+hmac = "0.13"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = { version = "0.4", features = ["wasm_js"] }
