@@ -24,7 +24,7 @@ hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = { version = "0.4", features = ["wasm_js"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 pbkdf2 = "0.12"
 
 [profile.release]
