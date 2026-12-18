@@ -21,7 +21,7 @@ maud = "0.28"
 mail-parser = "0.11"
 mail-builder = { version = "2.0", default-features = false }
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
