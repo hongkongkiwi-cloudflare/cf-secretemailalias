@@ -13,6 +13,7 @@ pub mod contacts;
 pub mod dedupe;
 pub mod domains;
 pub mod labels;
+pub mod passkeys;
 pub mod ratelimit;
 pub mod recipients;
 pub mod sessions;

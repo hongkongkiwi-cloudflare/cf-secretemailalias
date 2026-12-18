@@ -8,3 +8,4 @@ pub mod serializers;
 pub mod signing;
 pub mod totp;
 pub mod util;
+pub mod webauthn;

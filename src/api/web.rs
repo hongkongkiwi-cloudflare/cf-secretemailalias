@@ -1,4 +1,4 @@
-use super::{ensure_default_recipient, json_response, query_params};
+use super::{ensure_default_recipient, json_body, json_response, query_params};
 use crate::auth;
 use crate::config::App;
 use crate::db;
@@ -8,6 +8,7 @@ use alias_core::alias_gen::{generate_local_part, AliasFormat};
 use alias_core::email_rules::{is_valid_email, normalize_domain};
 use alias_core::models::{User, WebSession};
 use alias_core::util::now_secs;
+use alias_core::webauthn;
 use maud::html;
 use serde_json::json;
 use worker::{Method, Request, Response};
@@ -21,7 +22,7 @@ fn html_response(markup: maud::Html) -> Response {
             let h = resp.headers_mut();
             let _ = h.set(
                 "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'none'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             );
             let _ = h.set("X-Content-Type-Options", "nosniff");
             let _ = h.set("X-Frame-Options", "DENY");
@@ -206,12 +207,45 @@ fn css_response() -> Response {
     resp
 }
 
+fn js_response() -> Response {
+    let body = include_str!("../../static/webauthn.js");
+    let mut resp = Response::ok(body).unwrap_or_else(|_| Response::empty().unwrap());
+    let _ = resp
+        .headers_mut()
+        .set("Content-Type", "application/javascript; charset=utf-8");
+    let _ = resp
+        .headers_mut()
+        .set("Cache-Control", "public, max-age=3600");
+    resp
+}
+
+fn request_rp(req: &Request) -> (String, String) {
+    let rp_id = req
+        .url()
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_else(|| "localhost".to_string());
+    (rp_id, request_origin(req))
+}
+
+fn csrf_header_ok(req: &Request, session: &WebSession) -> bool {
+    req.headers()
+        .get("x-csrf-token")
+        .ok()
+        .flatten()
+        .map(|v| v.trim() == session.csrf_token)
+        .unwrap_or(false)
+}
+
 pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
     let path = req.path();
     let method = req.method();
 
     if path == "/assets/app.css" && method == Method::Get {
         return Ok(css_response());
+    }
+    if path == "/assets/webauthn.js" && method == Method::Get {
+        return Ok(js_response());
     }
     if path == "/healthz" && method == Method::Get {
         return Ok(json_response(
@@ -228,6 +262,26 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
 
     if path == "/auth/api_to_cookie" && method == Method::Get {
         return api_to_cookie(req, app).await;
+    }
+    if path == "/login/passkey/options" && method == Method::Post {
+        return passkey_login_options(req, app).await;
+    }
+    if path == "/login/passkey/verify" && method == Method::Post {
+        return passkey_login_verify(req, app).await;
+    }
+    if path == "/forgot" {
+        return match &method {
+            Method::Get => forgot_get(req, app).await,
+            Method::Post => forgot_post(req, app).await,
+            _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
+        };
+    }
+    if path == "/reset" {
+        return match &method {
+            Method::Get => reset_get(req, app).await,
+            Method::Post => reset_post(req, app).await,
+            _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
+        };
     }
     if path == "/login" {
         return match &method {
@@ -288,8 +342,16 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
                 "delete" => alias_delete(req, app, parts[0]).await,
                 "toggle" => alias_toggle(req, app, parts[0]).await,
                 "restore" => alias_restore(req, app, parts[0]).await,
+                "send" => alias_send(req, app, parts[0]).await,
                 _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
             };
+        }
+        if parts.len() == 3
+            && parts[1] == "contacts"
+            && parts[2] == "create"
+            && method == Method::Post
+        {
+            return alias_contact_create(req, app, parts[0]).await;
         }
     }
     if path == "/recipients" && method == Method::Get {
@@ -325,6 +387,41 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
                 Method::Post => contact_pgp_post(req, app, parts[0]).await,
                 _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
             };
+        }
+        if parts.len() == 2 && method == Method::Post {
+            return match parts[1] {
+                "toggle" => contact_toggle(req, app, parts[0]).await,
+                "delete" => contact_delete(req, app, parts[0]).await,
+                _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
+            };
+        }
+    }
+    if path == "/labels" && method == Method::Get {
+        return labels_get(req, app).await;
+    }
+    if path == "/labels/create" && method == Method::Post {
+        return label_create(req, app).await;
+    }
+    if let Some(rest) = path.strip_prefix("/labels/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 && method == Method::Post {
+            return match parts[1] {
+                "update" => label_update(req, app, parts[0]).await,
+                "delete" => label_delete(req, app, parts[0]).await,
+                _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
+            };
+        }
+    }
+    if path == "/blocklist" && method == Method::Get {
+        return blocklist_get(req, app).await;
+    }
+    if path == "/blocklist/create" && method == Method::Post {
+        return blocklist_create(req, app).await;
+    }
+    if let Some(rest) = path.strip_prefix("/blocklist/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 && parts[1] == "delete" && method == Method::Post {
+            return blocklist_delete(req, app, parts[0]).await;
         }
     }
     if path == "/domains" && method == Method::Get {
@@ -370,6 +467,18 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
                 "reset" => users_reset_password(req, app, parts[0]).await,
                 _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
             };
+        }
+    }
+    if path == "/account/passkeys/register/options" && method == Method::Post {
+        return passkey_register_options(req, app).await;
+    }
+    if path == "/account/passkeys/register/verify" && method == Method::Post {
+        return passkey_register_verify(req, app).await;
+    }
+    if let Some(rest) = path.strip_prefix("/account/passkeys/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 && parts[1] == "delete" && method == Method::Post {
+            return passkey_delete(req, app, parts[0]).await;
         }
     }
     if path == "/account/mfa/setup" && method == Method::Post {
@@ -456,7 +565,10 @@ async fn login_get(req: &Request, app: &App) -> ApiResult<Response> {
     if current_session(req, app).await?.is_some() {
         return Ok(redirect_to("/"));
     }
-    Ok(html_response(ui::login_page(None)))
+    let flash = flash_from_query(req);
+    Ok(html_response(ui::login_page_with_flash(
+        flash.as_ref().map(|(m, ok)| (m.as_str(), *ok)),
+    )))
 }
 
 const WEB_LOGIN_LIMIT: i64 = 8;
@@ -1312,9 +1424,13 @@ async fn account_get(req: &Request, app: &App) -> ApiResult<Response> {
     let Some((session, user)) = current_session(req, app).await? else {
         return Ok(redirect_to("/login"));
     };
+    let db = db::db(app)?;
+    let passkeys = db::passkeys::list_passkeys(&db, &user.id).await?;
     let flash = flash_from_query(req);
     let ctx = lctx("Account", "account", &user, &session, app, flash.as_ref());
-    Ok(html_response(ui::account_page(&ctx, &user, None)))
+    Ok(html_response(ui::account_page(
+        &ctx, &user, &passkeys, None,
+    )))
 }
 
 async fn account_post(req: &mut Request, app: &App) -> ApiResult<Response> {
@@ -1335,18 +1451,22 @@ async fn account_post(req: &mut Request, app: &App) -> ApiResult<Response> {
             .map(|h| auth::verify_password(h, &current_password))
             .unwrap_or(false);
         if !ok {
+            let passkeys = db::passkeys::list_passkeys(&db, &user.id).await?;
             let ctx = lctx("Account", "account", &user, &session, app, None);
             return Ok(html_response(ui::account_page(
                 &ctx,
                 &user,
+                &passkeys,
                 Some("Current password is incorrect."),
             )));
         }
         if new_password.len() < 8 {
+            let passkeys = db::passkeys::list_passkeys(&db, &user.id).await?;
             let ctx = lctx("Account", "account", &user, &session, app, None);
             return Ok(html_response(ui::account_page(
                 &ctx,
                 &user,
+                &passkeys,
                 Some("New password must be at least 8 characters."),
             )));
         }
@@ -1542,8 +1662,10 @@ async fn inbox_get(req: &Request, app: &App) -> ApiResult<Response> {
         return Ok(redirect_to("/login"));
     };
     let db = db::db(app)?;
+    let q = query_params(req)?;
+    let search = q.get("q").cloned().unwrap_or_default().trim().to_string();
     let settings = db::users::get_settings(&db, &user.id).await?;
-    let messages = db::archive::list_archived(&db, &user.id, 100, 0).await?;
+    let messages = db::archive::list_archived_filtered(&db, &user.id, &search, 100, 0).await?;
     let (count, total_bytes) = db::archive::stats_for_user(&db, &user.id).await?;
     let flash = flash_from_query(req);
     let ctx = lctx("Inbox", "inbox", &user, &session, app, flash.as_ref());
@@ -1551,6 +1673,7 @@ async fn inbox_get(req: &Request, app: &App) -> ApiResult<Response> {
         &ctx,
         &settings,
         &messages,
+        &search,
         app.config.r2_available,
         count,
         total_bytes,
@@ -1979,4 +2102,615 @@ async fn mfa_disable(req: &mut Request, app: &App) -> ApiResult<Response> {
         "Two-factor authentication disabled",
         true,
     ))
+}
+
+// ---- Passkeys (WebAuthn) ----
+
+async fn passkey_login_options(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let db = db::db(app)?;
+    let challenge = webauthn::generate_challenge();
+    db::passkeys::create_challenge(&db, None, "login", &challenge, now_secs() + 300).await?;
+    let (rp_id, _origin) = request_rp(req);
+    Ok(json_response(
+        200,
+        &webauthn::assertion_options(&rp_id, &challenge),
+    ))
+}
+
+fn challenge_from_client_data(client_data_b64: &str) -> ApiResult<String> {
+    let bytes = webauthn::b64url_decode(client_data_b64)
+        .map_err(|e| ApiError::bad_request(format!("Invalid clientDataJSON: {}", e)))?;
+    let data: webauthn::ClientData = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad_request("Invalid clientDataJSON"))?;
+    Ok(data.challenge.trim_end_matches('=').to_string())
+}
+
+async fn passkey_login_verify(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let body = json_body(req).await?;
+    let id = super::string_field(&body, "id")
+        .ok_or_else(|| ApiError::bad_request("credential id required"))?;
+    let response = body
+        .get("response")
+        .ok_or_else(|| ApiError::bad_request("response required"))?;
+    let client_data = super::string_field(response, "clientDataJSON")
+        .ok_or_else(|| ApiError::bad_request("clientDataJSON required"))?;
+    let auth_data = super::string_field(response, "authenticatorData")
+        .ok_or_else(|| ApiError::bad_request("authenticatorData required"))?;
+    let signature = super::string_field(response, "signature")
+        .ok_or_else(|| ApiError::bad_request("signature required"))?;
+    let challenge = challenge_from_client_data(&client_data)?;
+    let db = db::db(app)?;
+    let now = now_secs();
+    if !db::passkeys::take_challenge(&db, None, "login", &challenge, now).await? {
+        return Err(ApiError::bad_request("Challenge expired or unknown"));
+    }
+    let credential_id = webauthn::b64url_decode(&id)
+        .map(|b| webauthn::b64url_encode(&b))
+        .unwrap_or(id);
+    let Some(pk) = db::passkeys::get_passkey_by_credential(&db, &credential_id).await? else {
+        return Err(ApiError::unauthorized("Unknown passkey"));
+    };
+    let stored = webauthn::StoredPasskey {
+        credential_id: pk.credential_id.clone(),
+        alg: pk.alg,
+        public_key: webauthn::b64url_decode(&pk.public_key)
+            .map_err(|_| ApiError::internal("Invalid stored passkey key"))?,
+        sign_count: pk.sign_count as u32,
+    };
+    let (rp_id, origin) = request_rp(req);
+    let verified = webauthn::verify_assertion(
+        &rp_id,
+        &origin,
+        &challenge,
+        &stored,
+        &credential_id,
+        &client_data,
+        &auth_data,
+        &signature,
+    )
+    .map_err(ApiError::bad_request)?;
+    db::passkeys::update_passkey_use(
+        &db,
+        &pk.credential_id,
+        verified.sign_count,
+        verified.backed_up,
+        now,
+    )
+    .await?;
+    let user = db::users::find_user_by_id(&db, &pk.user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("User not found"))?;
+    let (token, hash, csrf) = auth::new_session_token();
+    db::sessions::create_session(&db, &user.id, &hash, &csrf, now + 7 * 86400).await?;
+    let mut resp = json_response(200, &json!({ "ok": true, "redirect": "/" }));
+    let secure = if app.config.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
+    let _ = resp.headers_mut().set(
+        "Set-Cookie",
+        &format!(
+            "alias_session={}; Path=/; HttpOnly; SameSite=Lax{}",
+            token, secure
+        ),
+    );
+    Ok(resp)
+}
+
+async fn passkey_register_options(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Err(ApiError::unauthorized("Sign in required"));
+    };
+    if !csrf_header_ok(req, &session) {
+        return Err(ApiError::forbidden("Invalid CSRF token"));
+    }
+    let db = db::db(app)?;
+    let challenge = webauthn::generate_challenge();
+    db::passkeys::create_challenge(
+        &db,
+        Some(&user.id),
+        "register",
+        &challenge,
+        now_secs() + 300,
+    )
+    .await?;
+    let existing = db::passkeys::list_passkeys(&db, &user.id).await?;
+    let exclude: Vec<String> = existing.into_iter().map(|p| p.credential_id).collect();
+    let (rp_id, _origin) = request_rp(req);
+    let user_name = user.username.clone().unwrap_or_else(|| user.email.clone());
+    let display_name = user
+        .name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| user.email.clone());
+    let opts = webauthn::registration_options(
+        &rp_id,
+        "cf-secretemailalias",
+        &user.id,
+        &user_name,
+        &display_name,
+        &challenge,
+        &exclude,
+    );
+    Ok(json_response(200, &opts))
+}
+
+async fn passkey_register_verify(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Err(ApiError::unauthorized("Sign in required"));
+    };
+    if !csrf_header_ok(req, &session) {
+        return Err(ApiError::forbidden("Invalid CSRF token"));
+    }
+    let body = json_body(req).await?;
+    let id = super::string_field(&body, "id")
+        .ok_or_else(|| ApiError::bad_request("credential id required"))?;
+    let response = body
+        .get("response")
+        .ok_or_else(|| ApiError::bad_request("response required"))?;
+    let client_data = super::string_field(response, "clientDataJSON")
+        .ok_or_else(|| ApiError::bad_request("clientDataJSON required"))?;
+    let attestation = super::string_field(response, "attestationObject")
+        .ok_or_else(|| ApiError::bad_request("attestationObject required"))?;
+    let name = super::string_field(&body, "name").unwrap_or_else(|| "Passkey".to_string());
+    let transports = super::string_field(&body, "transports");
+    let challenge = challenge_from_client_data(&client_data)?;
+    let db = db::db(app)?;
+    let now = now_secs();
+    if !db::passkeys::take_challenge(&db, Some(&user.id), "register", &challenge, now).await? {
+        return Err(ApiError::bad_request("Challenge expired or unknown"));
+    }
+    let (rp_id, origin) = request_rp(req);
+    let reg = webauthn::verify_registration(
+        &rp_id,
+        &origin,
+        &challenge,
+        &id,
+        &client_data,
+        &attestation,
+        transports.clone(),
+        Some(name),
+    )
+    .map_err(ApiError::bad_request)?;
+    let public_key_b64 = webauthn::b64url_encode(&reg.public_key);
+    db::passkeys::create_passkey(
+        &db,
+        &user.id,
+        &reg.credential_id,
+        reg.name.as_deref(),
+        reg.alg,
+        &public_key_b64,
+        reg.sign_count,
+        reg.aaguid.as_deref(),
+        reg.transports.as_deref(),
+        reg.backed_up,
+    )
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            ApiError::conflict("This passkey is already registered")
+        } else {
+            ApiError::from(e)
+        }
+    })?;
+    Ok(json_response(200, &json!({ "ok": true })))
+}
+
+async fn passkey_delete(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let _ = db::passkeys::delete_passkey(&db, &user.id, id).await?;
+    Ok(redirect_msg("/account", "Passkey removed", true))
+}
+
+// ---- Password reset ----
+
+async fn forgot_get(_req: &Request, _app: &App) -> ApiResult<Response> {
+    Ok(html_response(ui::forgot_page(None)))
+}
+
+async fn forgot_post(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let pairs = form_pairs(req).await?;
+    let email = form_get(&pairs, "email")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !is_valid_email(&email) {
+        return Ok(html_response(ui::forgot_page(Some(
+            "Enter a valid email address.",
+        ))));
+    }
+    if !app.config.outbound_capable() {
+        return Ok(html_response(ui::forgot_page(Some(
+            "Password reset via email requires an outbound email provider.",
+        ))));
+    }
+    let db = db::db(app)?;
+    if let Some(user) = db::users::find_user_by_email(&db, &email).await? {
+        let token = alias_core::util::random_urlsafe_token(32);
+        let hash = alias_core::util::sha256_hex(token.as_bytes());
+        db::passkeys::create_password_reset(&db, &user.id, &hash, now_secs() + 3600).await?;
+        let link = format!("{}/reset?token={}", request_origin(req), token);
+        let domain = match app.config.alias_domain.as_deref() {
+            Some(d) => d.to_string(),
+            None => db::domains::list_all_domains(&db)
+                .await?
+                .into_iter()
+                .find(|d| d.is_shared)
+                .map(|d| d.name)
+                .unwrap_or_default(),
+        };
+        if !domain.is_empty() {
+            let mail = alias_core::email_rewrite::OutboundMail {
+                from_email: format!("no-reply@{}", domain),
+                from_name: Some("cf-secretemailalias".to_string()),
+                to: user.email.clone(),
+                reply_to: None,
+                subject: "Reset your cf-secretemailalias password".to_string(),
+                text: Some(format!(
+                    "Use this link within one hour to reset your password:\n\n{}\n",
+                    link
+                )),
+                html: None,
+                attachments: vec![],
+                in_reply_to: None,
+            };
+            if let Err(err) = crate::email::send::send_outbound(app, &mail).await {
+                worker::console_log!("password reset email failed: {}", err);
+            }
+        }
+    }
+    Ok(html_response(ui::simple_page(
+        "Password reset",
+        "Check your email",
+        maud::html! {
+            p { "If an account exists for that address, a password reset link has been sent." }
+            p { a href="/login" { "Back to sign in" } }
+        },
+    )))
+}
+
+async fn reset_get(req: &Request, _app: &App) -> ApiResult<Response> {
+    let q = query_params(req)?;
+    let token = q.get("token").cloned().unwrap_or_default();
+    if token.trim().is_empty() {
+        return Ok(html_response(ui::error_page(
+            "Invalid link",
+            "Missing reset token.",
+        )));
+    }
+    Ok(html_response(ui::reset_page(&token, None)))
+}
+
+async fn reset_post(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let pairs = form_pairs(req).await?;
+    let token = form_get(&pairs, "token").unwrap_or_default();
+    let password = form_get(&pairs, "password").unwrap_or_default();
+    if password.len() < 8 {
+        return Ok(html_response(ui::reset_page(
+            &token,
+            Some("Password must be at least 8 characters."),
+        )));
+    }
+    let db = db::db(app)?;
+    let hash = alias_core::util::sha256_hex(token.as_bytes());
+    let Some(user_id) = db::passkeys::consume_password_reset(&db, &hash, now_secs()).await? else {
+        return Ok(html_response(ui::reset_page(
+            &token,
+            Some("The reset link is invalid or has expired."),
+        )));
+    };
+    let (pw_hash, algo) =
+        auth::hash_password(&password, app.config.password_hasher).map_err(ApiError::internal)?;
+    db::users::update_password(&db, &user_id, &pw_hash, &algo).await?;
+    db::sessions::delete_user_sessions(&db, &user_id).await?;
+    Ok(redirect_msg(
+        "/login",
+        "Password updated — you can sign in now",
+        true,
+    ))
+}
+
+// ---- UI parity: labels, blocklist, contacts, send-from ----
+
+async fn labels_get(req: &Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let db = db::db(app)?;
+    let labels = db::labels::list_labels(&db, &user.id).await?;
+    let flash = flash_from_query(req);
+    let ctx = lctx("Labels", "labels", &user, &session, app, flash.as_ref());
+    Ok(html_response(ui::labels_page(&ctx, &labels)))
+}
+
+async fn label_create(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let name = form_get(&pairs, "name")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Ok(redirect_msg("/labels", "Label name is required", false));
+    }
+    let colour = form_get(&pairs, "colour").unwrap_or_else(|| "#6b7280".to_string());
+    let db = db::db(app)?;
+    match db::labels::create_label(&db, &user.id, &name, &colour).await {
+        Ok(_) => Ok(redirect_msg("/labels", "Label created", true)),
+        Err(e) if e.to_string().contains("UNIQUE") => Ok(redirect_msg(
+            "/labels",
+            "A label with that name already exists",
+            false,
+        )),
+        Err(e) => Err(ApiError::from(e)),
+    }
+}
+
+async fn label_update(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let name = form_get(&pairs, "name").filter(|s| !s.trim().is_empty());
+    let colour = form_get(&pairs, "colour").filter(|s| !s.trim().is_empty());
+    let db = db::db(app)?;
+    let _ = db::labels::update_label(&db, &user.id, id, name.as_deref(), colour.as_deref()).await?;
+    Ok(redirect_msg("/labels", "Label updated", true))
+}
+
+async fn label_delete(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let _ = db::labels::delete_label(&db, &user.id, id).await?;
+    Ok(redirect_msg("/labels", "Label deleted", true))
+}
+
+async fn blocklist_get(req: &Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let db = db::db(app)?;
+    let rules = db::blocklist::list_all_for_user(&db, &user.id).await?;
+    let flash = flash_from_query(req);
+    let ctx = lctx(
+        "Blocklist",
+        "blocklist",
+        &user,
+        &session,
+        app,
+        flash.as_ref(),
+    );
+    Ok(html_response(ui::blocklist_page(&ctx, &rules)))
+}
+
+async fn blocklist_create(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let rule_type = form_get(&pairs, "type").unwrap_or_default();
+    let value = form_get(&pairs, "value")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(rule_type.as_str(), "email" | "domain") || value.is_empty() {
+        return Ok(redirect_msg(
+            "/blocklist",
+            "Enter an email or domain value",
+            false,
+        ));
+    }
+    let db = db::db(app)?;
+    let _ = db::blocklist::create_rule(&db, &user.id, &rule_type, &value).await?;
+    Ok(redirect_msg("/blocklist", "Blocklist rule added", true))
+}
+
+async fn blocklist_delete(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let _ = db::blocklist::delete_rule(&db, &user.id, id).await?;
+    Ok(redirect_msg("/blocklist", "Blocklist rule removed", true))
+}
+
+async fn alias_contact_create(req: &mut Request, app: &App, alias_id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let Some(alias) = db::aliases::get_alias_for_user(&db, &user.id, alias_id).await? else {
+        return Ok(redirect_msg("/aliases", "Alias not found", false));
+    };
+    let raw = form_get(&pairs, "contact").unwrap_or_default();
+    let Some((name, email)) = alias_core::email_rules::parse_contact(&raw) else {
+        return Ok(redirect_msg(
+            &format!("/aliases/{}", alias_id),
+            "Enter a valid contact email",
+            false,
+        ));
+    };
+    let _ = db::contacts::create_contact(&db, &alias.id, &user.id, &email, name.as_deref()).await?;
+    Ok(redirect_msg(
+        &format!("/aliases/{}", alias_id),
+        "Contact added",
+        true,
+    ))
+}
+
+async fn contact_toggle(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let Some(contact) = db::contacts::get_contact_for_user(&db, &user.id, id).await? else {
+        return Ok(redirect_msg("/aliases", "Contact not found", false));
+    };
+    db::contacts::set_block_forward(&db, &user.id, &contact.id, !contact.block_forward).await?;
+    Ok(redirect_msg(
+        &format!("/aliases/{}", contact.alias_id),
+        "Contact updated",
+        true,
+    ))
+}
+
+async fn contact_delete(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let Some(contact) = db::contacts::get_contact_for_user(&db, &user.id, id).await? else {
+        return Ok(redirect_msg("/aliases", "Contact not found", false));
+    };
+    let alias_id = contact.alias_id.clone();
+    db::contacts::delete_contact(&db, &user.id, &contact.id).await?;
+    Ok(redirect_msg(
+        &format!("/aliases/{}", alias_id),
+        "Contact deleted",
+        true,
+    ))
+}
+
+async fn alias_send(req: &mut Request, app: &App, alias_id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let back = format!("/aliases/{}", alias_id);
+    if !app.config.outbound_capable() {
+        return Ok(redirect_msg(
+            &back,
+            "Outbound sending is not configured",
+            false,
+        ));
+    }
+    let db = db::db(app)?;
+    let Some(alias) = db::aliases::get_alias_for_user(&db, &user.id, alias_id).await? else {
+        return Ok(redirect_msg("/aliases", "Alias not found", false));
+    };
+    let to = form_get(&pairs, "to")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let subject = form_get(&pairs, "subject").unwrap_or_default();
+    let message = form_get(&pairs, "message").unwrap_or_default();
+    if !is_valid_email(&to) {
+        return Ok(redirect_msg(&back, "Enter a valid recipient email", false));
+    }
+    let (contact, _) = db::contacts::create_contact(&db, &alias.id, &user.id, &to, None).await?;
+    let reverse =
+        alias_core::email_rules::reply_address(&contact.reverse_alias_token, &alias.domain);
+    let mail = alias_core::email_rewrite::OutboundMail {
+        from_email: alias.email.clone(),
+        from_name: alias.from_name.clone(),
+        to: to.clone(),
+        reply_to: Some(reverse.clone()),
+        subject: subject.clone(),
+        text: Some(message.clone()),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+    };
+    let now = now_secs();
+    let pgp_key = if alias.disable_pgp.unwrap_or(false) {
+        None
+    } else {
+        contact
+            .pgp_public_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+    };
+    let send_result = if pgp_key.is_some() {
+        let msg_id = format!(
+            "{}.{}@{}",
+            now,
+            alias_core::util::random_alphanumeric(8),
+            alias.domain
+        );
+        match alias_core::email_rewrite::build_pgp_mime(
+            &mail,
+            pgp_key.as_deref().unwrap_or(""),
+            now,
+            &msg_id,
+        ) {
+            Ok(raw) => {
+                crate::email::send::send_outbound_raw(app, &mail.from_email, &mail.to, &raw).await
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        crate::email::send::send_outbound(app, &mail).await
+    };
+    match send_result {
+        Ok(_) => {
+            db::aliases::record_sent(&db, &alias.id, now).await?;
+            db::contacts::update_last_sent(&db, &contact.id, now).await?;
+            db::activities::insert_activity(
+                &db,
+                Some(&alias.id),
+                Some(&contact.id),
+                "send",
+                &alias.email,
+                &to,
+                Some(&reverse),
+                now,
+            )
+            .await?;
+            if let Ok(settings) = db::users::get_settings(&db, &user.id).await {
+                if settings.archive_enabled {
+                    let msg_id = format!("send-{}@{}", now, alias.domain);
+                    if let Ok(raw) = alias_core::email_rewrite::build_raw_mime(&mail, now, &msg_id)
+                    {
+                        crate::archive::maybe_archive(
+                            app,
+                            &settings,
+                            crate::archive::ArchivePayload {
+                                user_id: &user.id,
+                                alias_id: Some(&alias.id),
+                                alias_email: &alias.email,
+                                direction: "out",
+                                action: "send",
+                                sender: &alias.email,
+                                recipient: &to,
+                                subject: Some(&subject),
+                                message_id: Some(&msg_id),
+                                raw: raw.as_bytes(),
+                                has_attachments: false,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            Ok(redirect_msg(&back, "Email sent from alias", true))
+        }
+        Err(err) => {
+            worker::console_log!("send-from-alias failed: {}", err);
+            Ok(redirect_msg(&back, &format!("Send failed: {}", err), false))
+        }
+    }
 }

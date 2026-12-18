@@ -1,0 +1,36 @@
+name = "cf-secretemailalias"
+main = "build/index.js"
+compatibility_date = "2026-12-17"
+account_id = "26190ad071ab644c41c1a064dca5e643"
+workers_dev = true
+preview_urls = false
+
+[build]
+command = "worker-build --release"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "secretemailalias"
+database_id = "b27d8547-b848-4df1-a2b5-e45d442028af"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "MAIL_R2"
+bucket_name = "secretemailalias-mail"
+
+# Cloudflare Email Service outbound sending. Uncomment after onboarding the alias
+# domain for Email Sending (required for rewritten forwards, replies and PGP/MIME).
+# [[send_email]]
+# name = "EMAIL"
+
+[triggers]
+crons = ["17 4 * * *"]
+
+[vars]
+OUTBOUND_PROVIDER = "auto"
+STRIP_TRACKERS = "true"
+COOKIE_SECURE = "true"
+PASSWORD_HASHER = "argon2id"
+REGISTRATION_OPEN = "false"
+CLOUDFLARE_ACCOUNT_ID = "26190ad071ab644c41c1a064dca5e643"
+WORKER_NAME = "cf-secretemailalias"

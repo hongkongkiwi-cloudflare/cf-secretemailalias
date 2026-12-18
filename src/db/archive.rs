@@ -138,3 +138,24 @@ pub async fn stats_for_user(db: &D1Database, user_id: &str) -> Result<(i64, i64)
     };
     Ok((get("c"), get("total")))
 }
+
+pub async fn list_archived_filtered(
+    db: &D1Database,
+    user_id: &str,
+    search: &str,
+    limit: i32,
+    offset: i32,
+) -> Result<Vec<ArchivedMessage>> {
+    let term = search.trim().to_string();
+    let res = worker::query!(
+        db,
+        "SELECT * FROM archived_messages WHERE user_id = ?1 AND (?2 = '' OR COALESCE(subject,'') LIKE '%' || ?2 || '%' OR COALESCE(sender,'') LIKE '%' || ?2 || '%' OR COALESCE(recipient,'') LIKE '%' || ?2 || '%' OR COALESCE(alias_email,'') LIKE '%' || ?2 || '%') ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4",
+        &user_id,
+        &term,
+        &limit,
+        &offset
+    )?
+    .all()
+    .await?;
+    res.results::<ArchivedMessage>()
+}

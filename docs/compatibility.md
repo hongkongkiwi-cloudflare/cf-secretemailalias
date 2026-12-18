@@ -132,6 +132,10 @@ Setup in Bitwarden/Vaultwarden: **Generator → Username → Forwarded email ali
 - Both SimpleLogin (`/api/auth/mfa` `{mfa_token,mfa_key,device}`) and addy.io (`{otp,mfa_key,device_name,expiration}`) extension login flows are supported; `mfa_key` is HMAC-signed with 5-minute expiry (`APP_SECRET`).
 - Web login form accepts an optional authenticator code; when enabled it is required.
 
+## WebAuthn / passkeys
+
+Web UI only (`/login` passkey button, `/account` passkey registration); see [webauthn.md](webauthn.md). Extensions/mobile clients continue to use API keys.
+
 ## Cloudflare API onboarding
 
 Admin-only (not a client protocol): `/domains/:id/onboard` calls the Cloudflare API to find/create the zone, enable Email Routing DNS, and set the zone catch-all to `WORKER_NAME`. Requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`; hidden when unconfigured.

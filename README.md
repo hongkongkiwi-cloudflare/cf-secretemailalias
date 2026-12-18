@@ -11,9 +11,9 @@ Self-hosted, multi-user email alias service built for **Cloudflare Workers** in 
 - **Forwarding modes** — direct raw `message.forward()` (verified destinations, forward-only) or rewritten forwarding via Cloudflare Email Sending, Resend, or Brevo.
 - **PGP/MIME** — per-recipient and per-contact OpenPGP public keys; matching forwards, reverse-alias replies, and addy send-from messages are encrypted as RFC 3156 `multipart/encrypted` PGP/MIME through the Cloudflare `send_email` binding (per-alias opt-out).
 - **Opt-in mail archive + web inbox** — raw messages stored privately in R2 (`MAIL_R2`), metadata in D1, sanitized reader in a sandboxed frame, attachment/raw `.eml` downloads, per-user retention enforced by a daily cron trigger.
-- **Account security** — Argon2id (default) or PBKDF2 password hashing, TOTP two-factor authentication, login/MFA/alias-creation rate limits in D1, CSRF tokens, HTTP-only `SameSite=Lax` session cookies, per-response CSP/nosniff/frame headers, CORS for extensions and web vaults, hashed API keys (`addy_io_` + 40 alphanumeric chars — valid for both extensions).
+- **Account security** — Argon2id (default) or PBKDF2 password hashing, TOTP two-factor authentication, **WebAuthn/FIDO2 passkeys** (ES256/EdDSA, `/assets/webauthn.js`), login/MFA/alias-creation rate limits in D1, CSRF tokens, HTTP-only `SameSite=Lax` session cookies, per-response CSP/nosniff/frame headers, CORS for extensions and web vaults, hashed API keys (`addy_io_` + 40 alphanumeric chars — valid for both extensions).
 - **Admin UI** — user creation/reset, admin toggles, domain management (including one-click Cloudflare zone/Email Routing onboarding when API credentials are configured), self-registration toggle (`REGISTRATION_OPEN`), instance status.
-- **Rust SSR UI** (`maud`) with no JS framework: dashboard, aliases, recipients/PGP, domains, API keys, activity, inbox, settings, account/MFA, users.
+- **Rust SSR UI** (`maud`) with minimal vanilla JS: dashboard, aliases (edit, contacts/reverse aliases, send-from-alias compose), recipients/PGP, labels, blocklist, domains (Cloudflare onboarding), API keys, activity, inbox (search/archive), settings, account (passkeys/TOTP/password), users, password reset (`/forgot`, `/reset`).
 
 ## Compatibility scope
 
@@ -28,7 +28,7 @@ Self-hosted, multi-user email alias service built for **Cloudflare Workers** in 
 | SimpleLogin mobile companion endpoints | — | Numeric IDs + mobile endpoints supported; no Android/iOS app E2E |
 | AliasVault | Self-hosted API | **Deferred** — requires SRP + zero-knowledge vault sync + E2EE storage, a separate large protocol |
 
-Also not implemented: WebAuthn/FIDO MFA (TOTP MFA is supported), full PGP encryption of arbitrary outbound UI mail (forward/reply/send-from PGP/MIME is supported), Cloudflare Email Sending domain onboarding via API (Email Routing zone onboarding + catch-all rule is automated), and AliasVault.
+Also not implemented: Cloudflare Email Sending domain onboarding via API (Email Routing zone onboarding + catch-all rule is automated). See [docs/aliasvault-spike.md](docs/aliasvault-spike.md) for AliasVault (separate zero-knowledge protocol) and [docs/webauthn.md](docs/webauthn.md) for passkeys.
 
 ## Architecture
 
@@ -101,6 +101,8 @@ npx wrangler secret put APP_SECRET                # openssl rand -hex 32
 # optional secrets: BOOTSTRAP_TOKEN, RESEND_API_KEY, BREVO_API_KEY
 npx wrangler deploy
 ```
+
+Deployed instance (Savage Apps account): **https://cf-secretemailalias.savage-apps.workers.dev** — production config is in `wrangler.production.toml` (D1 `secretemailalias`, R2 `secretemailalias-mail`, daily cron); `APP_SECRET` is set as a Worker secret. Complete Email Routing/Sending onboarding to enable inbound/outbound mail.
 
 Then complete the dashboard steps in [docs/cloudflare-setup.md](docs/cloudflare-setup.md): onboard the domain for **Email Routing** (catch-all rule → this Worker) and optionally **Email Sending** (for rewritten forwards, replies, PGP/MIME). Use a Worker Custom Domain over HTTPS so browser extensions accept the instance URL.
 

@@ -254,6 +254,23 @@ pub struct ArchivedMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Passkey {
+    pub id: String,
+    pub user_id: String,
+    pub credential_id: String,
+    pub name: Option<String>,
+    pub alg: i64,
+    pub public_key: String,
+    pub sign_count: i64,
+    pub aaguid: Option<String>,
+    pub transports: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub backed_up: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BlockRule {
     pub id: String,
     pub user_id: String,

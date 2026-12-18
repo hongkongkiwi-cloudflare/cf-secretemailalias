@@ -120,5 +120,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     let _ = db::sessions::cleanup_expired(&db).await;
     let _ = db::dedupe::prune(&db, now - 14 * 86400).await;
     let _ = db::ratelimit::prune(&db, now - 2 * 86400).await;
+    let _ = db::passkeys::cleanup_challenges(&db, now).await;
+    let _ = db::passkeys::cleanup_password_resets(&db, now).await;
     Ok(())
 }

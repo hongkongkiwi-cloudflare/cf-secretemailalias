@@ -1,6 +1,8 @@
 use alias_core::email_parse::ParsedEmail;
+use alias_core::email_rules::reply_address;
 use alias_core::models::{
-    Activity, Alias, ApiKey, ArchivedMessage, Contact, Domain, Label, Recipient, User, UserSettings,
+    Activity, Alias, ApiKey, ArchivedMessage, BlockRule, Contact, Domain, Label, Passkey,
+    Recipient, User, UserSettings,
 };
 use alias_core::util::format_datetime;
 use maud::{html, Html, DOCTYPE};
@@ -28,7 +30,9 @@ pub fn layout(ctx: &LayoutCtx<'_>, content: Html) -> Html {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (ctx.title) " · cf-secretemailalias" }
+                meta name="csrf-token" content=(ctx.csrf);
                 link rel="stylesheet" href="/assets/app.css";
+                script src="/assets/webauthn.js" defer="" {}
             }
             body {
                 header class="topbar" {
@@ -40,6 +44,8 @@ pub fn layout(ctx: &LayoutCtx<'_>, content: Html) -> Html {
                             (nav_link("/recipients", "Recipients", "recipients", ctx.active))
                             (nav_link("/domains", "Domains", "domains", ctx.active))
                             (nav_link("/api-keys", "API Keys", "api-keys", ctx.active))
+                            (nav_link("/labels", "Labels", "labels", ctx.active))
+                            (nav_link("/blocklist", "Blocklist", "blocklist", ctx.active))
                             (nav_link("/inbox", "Inbox", "inbox", ctx.active))
                             (nav_link("/messages", "Activity", "messages", ctx.active))
                             (nav_link("/settings", "Settings", "settings", ctx.active))
@@ -81,16 +87,8 @@ fn query_encode(value: &str) -> String {
     ser.finish().trim_start_matches("x=").to_string()
 }
 
-pub fn login_page(error: Option<&str>) -> Html {
-    let ctx = LayoutCtx {
-        title: "Login",
-        user: None,
-        active: "",
-        outbound: "",
-        flash: error.map(|e| (e, false)),
-        csrf: "",
-    };
-    let content = html! {
+fn login_content() -> Html {
+    html! {
         div class="card narrow" {
             h1 { "Sign in" }
             p class="muted" { "Sign in to manage aliases, domains, recipients, and API keys for your browser extensions." }
@@ -103,9 +101,39 @@ pub fn login_page(error: Option<&str>) -> Html {
                 input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456";
                 button type="submit" class="primary" { "Sign in" }
             }
+            hr;
+            div class="row" {
+                button type="button" id="passkey-login" class="primary" { "Sign in with a passkey" }
+                a href="/forgot" { "Forgot password?" }
+            }
+            div id="passkey-error" class="flash err" hidden="" {}
+            p class="muted" { "Passkeys work over HTTPS (or localhost) in modern browsers. Browser extensions continue to use API keys." }
         }
+    }
+}
+
+pub fn login_page(error: Option<&str>) -> Html {
+    let ctx = LayoutCtx {
+        title: "Login",
+        user: None,
+        active: "",
+        outbound: "",
+        flash: error.map(|e| (e, false)),
+        csrf: "",
     };
-    layout(&ctx, content)
+    layout(&ctx, login_content())
+}
+
+pub fn login_page_with_flash(flash: Option<(&str, bool)>) -> Html {
+    let ctx = LayoutCtx {
+        title: "Login",
+        user: None,
+        active: "",
+        outbound: "",
+        flash,
+        csrf: "",
+    };
+    layout(&ctx, login_content())
 }
 
 pub fn register_page(error: Option<&str>) -> Html {
@@ -417,15 +445,21 @@ pub fn alias_detail_page(
             }
             section class="card" {
                 h2 { "Reverse aliases / contacts" }
+                form method="post" action=(format!("/aliases/{}/contacts/create", alias.id)) class="row" {
+                    input type="hidden" name="_csrf" value=(ctx.csrf);
+                    input type="text" name="contact" placeholder="name@example.com or Name <email>";
+                    button type="submit" class="primary" { "Add contact" }
+                }
                 @if contacts.is_empty() {
                     p class="muted" { "Contacts are created automatically when mail is forwarded or when you add a reverse alias in the extension." }
                 } @else {
                     table class="table compact" {
-                        thead { tr { th { "Contact" } th { "Last sent" } th { "PGP" } th { "Blocked" } } }
+                        thead { tr { th { "Contact" } th { "Reverse alias" } th { "Last sent" } th { "PGP" } th { "Blocked" } th { "" } } }
                         tbody {
                             @for c in contacts {
                                 tr {
                                     td { (c.email) }
+                                    td { code { (reply_address(&c.reverse_alias_token, &alias.domain)) } }
                                     td { (c.last_email_sent_at.map(|t| format_datetime(t, false)).unwrap_or_else(|| "—".into())) }
                                     td {
                                         @if let Some(fp) = &c.pgp_fingerprint {
@@ -435,10 +469,29 @@ pub fn alias_detail_page(
                                         a href=(format!("/contacts/{}/pgp", c.id)) { @if c.pgp_public_key.is_some() { "Manage" } @else { "Add key" } }
                                     }
                                     td { @if c.block_forward { "yes" } @else { "no" } }
+                                    td class="actions" {
+                                        form method="post" action=(format!("/contacts/{}/toggle", c.id)) class="inline" {
+                                            input type="hidden" name="_csrf" value=(ctx.csrf);
+                                            button type="submit" class="small" { @if c.block_forward { "Unblock" } @else { "Block" } }
+                                        }
+                                        form method="post" action=(format!("/contacts/{}/delete", c.id)) class="inline" {
+                                            input type="hidden" name="_csrf" value=(ctx.csrf);
+                                            button type="submit" class="small danger" { "Delete" }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                hr;
+                h2 { "Send an email from this alias" }
+                form method="post" action=(format!("/aliases/{}/send", alias.id)) {
+                    input type="hidden" name="_csrf" value=(ctx.csrf);
+                    label { "To" } input type="email" name="to" required="required";
+                    label { "Subject" } input type="text" name="subject" required="required";
+                    label { "Message" } textarea name="message" rows="4" required="required" {}
+                    button type="submit" class="primary" { "Send from alias" }
                 }
             }
         }
@@ -847,7 +900,12 @@ pub fn messages_page(ctx: &LayoutCtx<'_>, activities: &[Activity]) -> Html {
     layout(ctx, content)
 }
 
-pub fn account_page(ctx: &LayoutCtx<'_>, user: &User, error: Option<&str>) -> Html {
+pub fn account_page(
+    ctx: &LayoutCtx<'_>,
+    user: &User,
+    passkeys: &[Passkey],
+    error: Option<&str>,
+) -> Html {
     let content = html! {
         h1 { "Account" }
         @if let Some(e) = error {
@@ -868,6 +926,37 @@ pub fn account_page(ctx: &LayoutCtx<'_>, user: &User, error: Option<&str>) -> Ht
                     input type="password" name="new_password" autocomplete="new-password";
                     button type="submit" class="primary" { "Save account" }
                 }
+            }
+            div class="card" {
+                h2 { "Passkeys (WebAuthn / FIDO2)" }
+                p class="muted" { "Sign in to the web UI with a device passkey, fingerprint, or security key. Passkeys work over HTTPS or localhost." }
+                @if !passkeys.is_empty() {
+                    table class="table compact" {
+                        thead { tr { th { "Name" } th { "Created" } th { "Last used" } th { "" } } }
+                        tbody {
+                            @for pk in passkeys {
+                                tr {
+                                    td { (pk.name.as_deref().unwrap_or("Passkey")) " " @if pk.backed_up { span class="badge" { "synced" } } }
+                                    td { (format_datetime(pk.created_at, false)) }
+                                    td { (pk.last_used_at.map(|t| format_datetime(t, false)).unwrap_or_else(|| "—".into())) }
+                                    td class="actions" {
+                                        form method="post" action=(format!("/account/passkeys/{}/delete", pk.id)) class="inline" {
+                                            input type="hidden" name="_csrf" value=(ctx.csrf);
+                                            button type="submit" class="small danger" { "Remove" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } @else {
+                    p class="muted" { "No passkeys registered yet." }
+                }
+                div class="row" {
+                    input type="text" id="passkey-name" placeholder="Passkey name (e.g. MacBook)";
+                    button type="button" id="passkey-register" class="primary" { "Add passkey" }
+                }
+                div id="passkey-error" class="flash err" hidden="" {}
             }
             div class="card" {
                 h2 { "Two-factor authentication (TOTP)" }
@@ -931,12 +1020,18 @@ pub fn inbox_page(
     ctx: &LayoutCtx<'_>,
     settings: &UserSettings,
     messages: &[ArchivedMessage],
+    search: &str,
     r2_available: bool,
     count: i64,
     total_bytes: i64,
 ) -> Html {
     let content = html! {
         h1 { "Inbox" }
+        form method="get" action="/inbox" class="row" {
+            input type="text" name="q" value=(search) placeholder="Search subject, sender, recipient, alias";
+            button type="submit" { "Search" }
+            @if !search.is_empty() { a class="button" href="/inbox" { "Clear" } }
+        }
         @if !r2_available {
             div class="flash err" {
                 "Archive storage is not configured. Add an R2 bucket binding named MAIL_R2 in wrangler.toml and create the bucket to enable archiving."
@@ -1177,6 +1272,137 @@ pub fn contact_pgp_page(
                     button type="submit" class="primary" { "Save PGP key" }
                     @if contact.pgp_public_key.is_some() {
                         button type="submit" name="remove" value="1" class="danger" { "Remove key" }
+                    }
+                }
+            }
+        }
+    };
+    layout(ctx, content)
+}
+
+pub fn forgot_page(error: Option<&str>) -> Html {
+    let ctx = LayoutCtx {
+        title: "Forgot password",
+        user: None,
+        active: "",
+        outbound: "",
+        flash: error.map(|e| (e, false)),
+        csrf: "",
+    };
+    let content = html! {
+        div class="card narrow" {
+            h1 { "Reset your password" }
+            p class="muted" { "Enter your account email and we'll send a reset link if the account exists." }
+            form method="post" action="/forgot" {
+                label { "Email" }
+                input type="email" name="email" autocomplete="email" required="required" autofocus="autofocus";
+                button type="submit" class="primary" { "Send reset link" }
+            }
+            p class="muted" { a href="/login" { "Back to sign in" } }
+        }
+    };
+    layout(&ctx, content)
+}
+
+pub fn reset_page(token: &str, error: Option<&str>) -> Html {
+    let ctx = LayoutCtx {
+        title: "Reset password",
+        user: None,
+        active: "",
+        outbound: "",
+        flash: error.map(|e| (e, false)),
+        csrf: "",
+    };
+    let content = html! {
+        div class="card narrow" {
+            h1 { "Choose a new password" }
+            form method="post" action="/reset" {
+                input type="hidden" name="token" value=(token);
+                label { "New password (min 8 characters)" }
+                input type="password" name="password" minlength="8" autocomplete="new-password" required="required" autofocus="autofocus";
+                button type="submit" class="primary" { "Update password" }
+            }
+        }
+    };
+    layout(&ctx, content)
+}
+
+pub fn labels_page(ctx: &LayoutCtx<'_>, labels: &[Label]) -> Html {
+    let content = html! {
+        h1 { "Labels" }
+        div class="card" {
+            h2 { "Create label" }
+            form method="post" action="/labels/create" class="row" {
+                input type="hidden" name="_csrf" value=(ctx.csrf);
+                input type="text" name="name" placeholder="Label name" required="required";
+                input type="text" name="colour" value="#6b7280" placeholder="#hex";
+                button type="submit" class="primary" { "Create label" }
+            }
+        }
+        @if labels.is_empty() {
+            div class="card" { p class="muted" { "No labels yet." } }
+        } @else {
+            table class="table" {
+                thead { tr { th { "Label" } th { "Colour" } th { "Created" } th { "" } } }
+                tbody {
+                    @for l in labels {
+                        tr {
+                            td { span class="badge" style=(format!("background:{}", l.colour)) { (l.name) } }
+                            td { form method="post" action=(format!("/labels/{}/update", l.id)) class="row" {
+                                input type="hidden" name="_csrf" value=(ctx.csrf);
+                                input type="color" name="colour" value=(l.colour);
+                                button type="submit" class="small" { "Update colour" }
+                            } }
+                            td { (format_datetime(l.created_at, false)) }
+                            td class="actions" {
+                                form method="post" action=(format!("/labels/{}/delete", l.id)) class="inline" {
+                                    input type="hidden" name="_csrf" value=(ctx.csrf);
+                                    button type="submit" class="small danger" { "Delete" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    layout(ctx, content)
+}
+
+pub fn blocklist_page(ctx: &LayoutCtx<'_>, rules: &[BlockRule]) -> Html {
+    let content = html! {
+        h1 { "Blocklist" }
+        div class="card" {
+            p class="muted" { "Matching senders are accepted then dropped before forwarding; blocks are recorded in Activity." }
+            form method="post" action="/blocklist/create" class="row" {
+                input type="hidden" name="_csrf" value=(ctx.csrf);
+                select name="type" {
+                    option value="email" { "Email" }
+                    option value="domain" { "Domain" }
+                }
+                input type="text" name="value" placeholder="spam@example.com or example.com" required="required";
+                button type="submit" class="primary" { "Add rule" }
+            }
+        }
+        @if rules.is_empty() {
+            div class="card" { p class="muted" { "Blocklist is empty." } }
+        } @else {
+            table class="table" {
+                thead { tr { th { "Type" } th { "Value" } th { "Blocked" } th { "Last blocked" } th { "" } } }
+                tbody {
+                    @for r in rules {
+                        tr {
+                            td { (r.rule_type) }
+                            td { code { (r.value) } }
+                            td { (r.blocked) }
+                            td { (r.last_blocked_at.map(|t| format_datetime(t, false)).unwrap_or_else(|| "—".into())) }
+                            td class="actions" {
+                                form method="post" action=(format!("/blocklist/{}/delete", r.id)) class="inline" {
+                                    input type="hidden" name="_csrf" value=(ctx.csrf);
+                                    button type="submit" class="small danger" { "Delete" }
+                                }
+                            }
+                        }
                     }
                 }
             }
