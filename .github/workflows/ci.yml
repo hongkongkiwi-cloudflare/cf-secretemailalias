@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: fmt, clippy, tests, wasm, smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Check wasm target
+        run: cargo check --target wasm32-unknown-unknown --locked
+
+      - name: Check migrations apply locally
+        run: npx -y wrangler@4 d1 migrations apply DB --local
+        env:
+          WRANGLER_SEND_METRICS: "false"
+
+      - name: Build Worker bundle
+        run: |
+          cargo install worker-build --locked
+          worker-build --release
+
+      - name: Smoke test (local wrangler dev)
+        run: python3 scripts/smoke_test.py
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          CI: "1"
+
+      - name: Install Playwright Chromium
+        run: npx -y playwright@1.65.1 install chromium
+
+      - name: Browser extension E2E (SimpleLogin + addy.io)
+        run: python3 tests/e2e/run.py
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          CI: "1"

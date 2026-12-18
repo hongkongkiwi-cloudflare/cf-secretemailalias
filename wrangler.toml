@@ -1,0 +1,46 @@
+name = "cf-secretemailalias"
+main = "build/index.js"
+compatibility_date = "2026-12-17"
+workers_dev = true
+
+[build]
+command = "worker-build --release"
+
+# D1 database (state: users, aliases, domains, recipients, labels, contacts, activity, archive metadata).
+# Create with `wrangler d1 create secretemailalias` and paste the returned database_id here.
+[[d1_databases]]
+binding = "DB"
+database_name = "secretemailalias"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# R2 bucket for the opt-in web inbox archive (raw .eml objects).
+# Create with `wrangler r2 bucket create secretemailalias-mail`.
+[[r2_buckets]]
+binding = "MAIL_R2"
+bucket_name = "secretemailalias-mail"
+
+# Cloudflare Email Service outbound sending. Uncomment and onboard your alias domain
+# under Email Service -> Email Sending (SPF/DKIM/DMARC records are managed for you).
+# With OUTBOUND_PROVIDER=auto this binding takes precedence over RESEND_API_KEY / BREVO_API_KEY.
+# [[send_email]]
+# name = "EMAIL"
+
+# Daily maintenance: purge expired archive messages + R2 objects, expired sessions, stale dedupe rows.
+[triggers]
+crons = ["17 4 * * *"]
+
+[vars]
+OUTBOUND_PROVIDER = "auto"
+STRIP_TRACKERS = "true"
+COOKIE_SECURE = "true"
+# Argon2id is recommended on Workers Paid; set to "pbkdf2" if running on Free CPU limits.
+PASSWORD_HASHER = "argon2id"
+# Set true to allow self-service account registration at /register (default: admin-provisioned accounts only).
+REGISTRATION_OPEN = "false"
+# Optional: seeds a shared alias domain on first run / login.
+# ALIAS_DOMAIN = "alias.example.com"
+# Optional Cloudflare API onboarding for custom domains (admin UI "Onboard" button):
+# create the API token with `wrangler secret put CLOUDFLARE_API_TOKEN` and set:
+# CLOUDFLARE_ACCOUNT_ID = "your-account-id"
+# WORKER_NAME = "cf-secretemailalias"

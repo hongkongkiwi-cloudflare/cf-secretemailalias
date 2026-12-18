@@ -1,0 +1,67 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Apply D1 migrations and deploy Worker
+    runs-on: ubuntu-latest
+    if: vars.DEPLOY_ENABLED == 'true'
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install worker-build
+        run: cargo install worker-build --locked
+
+      - name: Build Worker
+        run: worker-build --release
+
+      - name: Configure D1 database id
+        env:
+          D1_ID: ${{ vars.D1_DATABASE_ID }}
+        run: |
+          if [ -n "$D1_ID" ]; then
+            sed -i "s/00000000-0000-0000-0000-000000000000/${D1_ID}/" wrangler.toml
+          fi
+          if grep -q "00000000-0000-0000-0000-000000000000" wrangler.toml; then
+            echo "::error::Set repository variable D1_DATABASE_ID or paste the database_id into wrangler.toml"
+            exit 1
+          fi
+
+      - name: Ensure R2 bucket exists
+        run: npx -y wrangler@4 r2 bucket create secretemailalias-mail || true
+
+      - name: Apply D1 migrations
+        run: npx -y wrangler@4 d1 migrations apply DB --remote
+
+      - name: Deploy Worker
+        run: npx -y wrangler@4 deploy

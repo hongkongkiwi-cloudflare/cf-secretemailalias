@@ -1,0 +1,12 @@
+/target
+/build
+/.wrangler
+/node_modules
+/.dev.vars
+.DS_Store
+__pycache__/
+*.pyc
+
+.e2e/
+tests/e2e/node_modules/
+.commandcode/

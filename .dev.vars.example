@@ -1,0 +1,11 @@
+# Local development secrets for `wrangler dev` (copy to .dev.vars; never commit .dev.vars).
+APP_SECRET=change-me-local-dev-hmac-secret
+# Required only when adding extra administrators after the first user exists.
+BOOTSTRAP_TOKEN=
+# Local HTTP cookies: set false so browsers store the session cookie over http://localhost.
+COOKIE_SECURE=false
+# Optional outbound providers (Cloudflare send_email binding takes precedence when configured):
+# RESEND_API_KEY=
+# BREVO_API_KEY=
+# Optional shared alias domain seeded automatically on setup/login:
+# ALIAS_DOMAIN=alias.test
