@@ -192,3 +192,84 @@ pub async fn onboard_domain(app: &App, name: &str) -> Result<OnboardOutcome, Str
         catch_all_worker: true,
     })
 }
+
+pub struct DnsReport {
+    pub routing_ok: bool,
+    pub sending_ok: bool,
+    pub missing: Vec<String>,
+}
+
+pub async fn check_dns(app: &App, domain: &str, zone_id: &str) -> Result<DnsReport, String> {
+    let path = format!("/zones/{}/dns_records?per_page=100", zone_id);
+    let res = cf_call(app, Method::Get, &path, None).await?;
+    let records = res
+        .get("result")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has = |rtype: &str, name: &str, needle: &str| -> bool {
+        records.iter().any(|r| {
+            let typ = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let n = r
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let content = r
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            typ.eq_ignore_ascii_case(rtype)
+                && n == name.to_ascii_lowercase()
+                && content.contains(&needle.to_ascii_lowercase())
+        })
+    };
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let cf_bounce = format!("cf-bounce.{}", domain);
+    let mut missing = Vec::new();
+    let checks = [
+        (
+            "routing MX (mx.cloudflare.net)",
+            has("MX", &domain, "mx.cloudflare.net"),
+        ),
+        (
+            "routing SPF (_spf.mx.cloudflare.net)",
+            has("TXT", &domain, "_spf.mx.cloudflare.net"),
+        ),
+        (
+            "routing DKIM (cf2024-1._domainkey)",
+            has("TXT", &format!("cf2024-1._domainkey.{}", domain), "p="),
+        ),
+        (
+            "sending MX (cf-bounce mx.cloudflare.net)",
+            has("MX", &cf_bounce, "mx.cloudflare.net"),
+        ),
+        (
+            "sending SPF (cf-bounce _spf.mx.cloudflare.net)",
+            has("TXT", &cf_bounce, "_spf.mx.cloudflare.net"),
+        ),
+        (
+            "sending DKIM (cf-bounce._domainkey)",
+            has("TXT", &format!("cf-bounce._domainkey.{}", domain), "p="),
+        ),
+        (
+            "DMARC (_dmarc)",
+            has("TXT", &format!("_dmarc.{}", domain), "v=dmarc1"),
+        ),
+    ];
+    for (label, ok) in checks {
+        if !ok {
+            missing.push(label.to_string());
+        }
+    }
+    let routing_ok = missing.iter().all(|m| !m.starts_with("routing"));
+    let sending_ok = missing
+        .iter()
+        .all(|m| !m.starts_with("sending") && m != "DMARC (_dmarc)");
+    Ok(DnsReport {
+        routing_ok,
+        sending_ok,
+        missing,
+    })
+}

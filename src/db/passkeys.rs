@@ -250,3 +250,69 @@ pub async fn cleanup_password_resets(db: &D1Database, now: i64) -> Result<()> {
     .await?;
     Ok(())
 }
+
+pub async fn create_email_verification(
+    db: &D1Database,
+    user_id: &str,
+    token_hash: &str,
+    expires_at: i64,
+) -> Result<()> {
+    let id = new_id();
+    let now = now_secs();
+    worker::query!(
+        db,
+        "INSERT INTO email_verifications (id, user_id, token_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        &id,
+        &user_id,
+        &token_hash,
+        &ts(expires_at),
+        &ts(now)
+    )?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn consume_email_verification(
+    db: &D1Database,
+    token_hash: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    let row = worker::query!(
+        db,
+        "SELECT id, user_id FROM email_verifications WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2 ORDER BY created_at DESC LIMIT 1",
+        &token_hash,
+        &ts(now)
+    )?
+    .first::<serde_json::Value>(None)
+    .await?;
+    let Some(value) = row else {
+        return Ok(None);
+    };
+    let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let Some(user_id) = value.get("user_id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    worker::query!(
+        db,
+        "UPDATE email_verifications SET used_at = ?2 WHERE id = ?1",
+        &id,
+        &ts(now)
+    )?
+    .run()
+    .await?;
+    Ok(Some(user_id.to_string()))
+}
+
+pub async fn cleanup_email_verifications(db: &D1Database, now: i64) -> Result<()> {
+    worker::query!(
+        db,
+        "DELETE FROM email_verifications WHERE expires_at <= ?1 OR used_at IS NOT NULL",
+        &ts(now)
+    )?
+    .run()
+    .await?;
+    Ok(())
+}

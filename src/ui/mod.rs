@@ -216,6 +216,17 @@ pub struct DashboardView<'a> {
 
 pub fn dashboard_page(ctx: &LayoutCtx<'_>, v: &DashboardView<'_>) -> Html {
     let content = html! {
+        @if let Some(u) = ctx.user {
+            @if !u.email_verified {
+                div class="flash err" {
+                    "Your email address is not verified yet. "
+                    form method="post" action="/account/verify/resend" class="inline" {
+                        input type="hidden" name="_csrf" value=(ctx.csrf);
+                        button type="submit" class="small" { "Resend verification email" }
+                    }
+                }
+            }
+        }
         h1 { "Dashboard" }
         div class="grid stats" {
             div class="stat" { span class="muted" { "Aliases" } strong { (v.aliases) } }
@@ -644,6 +655,12 @@ pub fn domains_page(
                                 }
                             }
                             td class="actions" {
+                                @if is_admin && cf_onboard_available && d.cloudflare_zone_id.is_some() {
+                                    form method="post" action=(format!("/domains/{}/check-dns", d.id)) class="inline" {
+                                        input type="hidden" name="_csrf" value=(ctx.csrf);
+                                        button type="submit" class="small" { "Check DNS" }
+                                    }
+                                }
                                 @if is_admin && cf_onboard_available && !d.routing_enabled {
                                     form method="post" action=(format!("/domains/{}/onboard", d.id)) class="inline" {
                                         input type="hidden" name="_csrf" value=(ctx.csrf);

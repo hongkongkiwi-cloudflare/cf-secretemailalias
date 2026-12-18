@@ -100,6 +100,7 @@ pub async fn create_user(db: &D1Database, new: NewUser<'_>) -> ApiResult<User> {
         is_premium: true,
         totp_secret: None,
         totp_enabled: false,
+        email_verified: true,
         created_at: now,
         updated_at: now,
     })
@@ -132,6 +133,19 @@ pub async fn set_totp(
         &user_id,
         &secret,
         &flag(enabled),
+        &ts(now_secs())
+    )?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn set_email_verified(db: &D1Database, user_id: &str, verified: bool) -> Result<()> {
+    worker::query!(
+        db,
+        "UPDATE users SET email_verified = ?2, updated_at = ?3 WHERE id = ?1",
+        &user_id,
+        &flag(verified),
         &ts(now_secs())
     )?
     .run()

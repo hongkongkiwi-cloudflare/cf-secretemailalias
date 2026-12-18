@@ -41,6 +41,8 @@ pub struct User {
     pub totp_secret: Option<String>,
     #[serde(default, deserialize_with = "de_bool")]
     pub totp_enabled: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub email_verified: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

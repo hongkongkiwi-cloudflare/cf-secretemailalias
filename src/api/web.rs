@@ -269,6 +269,9 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
     if path == "/login/passkey/verify" && method == Method::Post {
         return passkey_login_verify(req, app).await;
     }
+    if path == "/verify" && method == Method::Get {
+        return verify_email(req, app).await;
+    }
     if path == "/forgot" {
         return match &method {
             Method::Get => forgot_get(req, app).await,
@@ -437,6 +440,7 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
                 "update" => domain_update(req, app, parts[0]).await,
                 "delete" => domain_delete(req, app, parts[0]).await,
                 "onboard" => domain_onboard(req, app, parts[0]).await,
+                "check-dns" => domain_check_dns(req, app, parts[0]).await,
                 _ => Ok(html_response(ui::error_page("Not found", "Unknown route"))),
             };
         }
@@ -480,6 +484,9 @@ pub async fn route(req: &mut Request, app: &App) -> ApiResult<Response> {
         if parts.len() == 2 && parts[1] == "delete" && method == Method::Post {
             return passkey_delete(req, app, parts[0]).await;
         }
+    }
+    if path == "/account/verify/resend" && method == Method::Post {
+        return resend_verification(req, app).await;
     }
     if path == "/account/mfa/setup" && method == Method::Post {
         return mfa_setup(req, app).await;
@@ -1648,6 +1655,7 @@ async fn register_post(req: &mut Request, app: &App) -> ApiResult<Response> {
     match created {
         Ok(user) => {
             let _ = ensure_default_recipient(&db, &user).await;
+            let _ = send_verification_email(req, app, &db, &user).await;
             start_session(app, &user.id, "/").await
         }
         Err(err) if err.status == 409 => Ok(html_response(ui::register_page(Some(
@@ -2712,5 +2720,157 @@ async fn alias_send(req: &mut Request, app: &App, alias_id: &str) -> ApiResult<R
             worker::console_log!("send-from-alias failed: {}", err);
             Ok(redirect_msg(&back, &format!("Send failed: {}", err), false))
         }
+    }
+}
+
+async fn send_verification_email(
+    req: &Request,
+    app: &App,
+    db: &worker::d1::D1Database,
+    user: &User,
+) -> ApiResult<bool> {
+    if !app.config.outbound_capable() || user.email_verified {
+        return Ok(false);
+    }
+    let domain = match app.config.alias_domain.as_deref() {
+        Some(d) => d.to_string(),
+        None => db::domains::list_all_domains(db)
+            .await?
+            .into_iter()
+            .find(|d| d.is_shared)
+            .map(|d| d.name)
+            .unwrap_or_default(),
+    };
+    if domain.is_empty() {
+        return Ok(false);
+    }
+    let token = alias_core::util::random_urlsafe_token(32);
+    let hash = alias_core::util::sha256_hex(token.as_bytes());
+    db::passkeys::create_email_verification(db, &user.id, &hash, now_secs() + 86400).await?;
+    let link = format!("{}/verify?token={}", request_origin(req), token);
+    let mail = alias_core::email_rewrite::OutboundMail {
+        from_email: format!("no-reply@{}", domain),
+        from_name: Some("cf-secretemailalias".to_string()),
+        to: user.email.clone(),
+        reply_to: None,
+        subject: "Verify your cf-secretemailalias email".to_string(),
+        text: Some(format!("Confirm your account email:\n\n{}\n", link)),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+    };
+    match crate::email::send::send_outbound(app, &mail).await {
+        Ok(_) => {
+            db::users::set_email_verified(db, &user.id, false).await?;
+            Ok(true)
+        }
+        Err(err) => {
+            worker::console_log!("verification email failed: {}", err);
+            Ok(false)
+        }
+    }
+}
+
+async fn resend_verification(req: &mut Request, app: &App) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    if user.email_verified {
+        return Ok(redirect_msg("/", "Email is already verified", true));
+    }
+    let db = db::db(app)?;
+    match send_verification_email(req, app, &db, &user).await? {
+        true => Ok(redirect_msg("/", "Verification email sent", true)),
+        false => Ok(redirect_msg(
+            "/",
+            "Could not send verification email",
+            false,
+        )),
+    }
+}
+
+async fn verify_email(req: &Request, app: &App) -> ApiResult<Response> {
+    let q = query_params(req)?;
+    let token = q.get("token").cloned().unwrap_or_default();
+    if token.trim().is_empty() {
+        return Ok(html_response(ui::error_page(
+            "Invalid link",
+            "Missing verification token.",
+        )));
+    }
+    let db = db::db(app)?;
+    let hash = alias_core::util::sha256_hex(token.as_bytes());
+    let Some(user_id) = db::passkeys::consume_email_verification(&db, &hash, now_secs()).await?
+    else {
+        return Ok(html_response(ui::error_page(
+            "Invalid link",
+            "The verification link is invalid or has expired.",
+        )));
+    };
+    db::users::set_email_verified(&db, &user_id, true).await?;
+    Ok(redirect_msg(
+        "/login",
+        "Email verified — you can sign in now",
+        true,
+    ))
+}
+
+async fn domain_check_dns(req: &mut Request, app: &App, id: &str) -> ApiResult<Response> {
+    let Some((session, user)) = current_session(req, app).await? else {
+        return Ok(redirect_to("/login"));
+    };
+    if !user.is_admin {
+        return Ok(redirect_msg(
+            "/domains",
+            "Only administrators can check Cloudflare DNS",
+            false,
+        ));
+    }
+    let pairs = form_pairs(req).await?;
+    require_csrf(&session, &pairs)?;
+    let db = db::db(app)?;
+    let Some(mut domain) = db::domains::find_domain_by_id(&db, id).await? else {
+        return Ok(redirect_msg("/domains", "Domain not found", false));
+    };
+    let Some(zone_id) = domain.cloudflare_zone_id.clone() else {
+        return Ok(redirect_msg(
+            "/domains",
+            "Run Cloudflare onboarding first (zone id missing)",
+            false,
+        ));
+    };
+    if app.config.cloudflare_api_token.is_none() {
+        return Ok(redirect_msg(
+            "/domains",
+            "CLOUDFLARE_API_TOKEN is not configured",
+            false,
+        ));
+    }
+    match crate::cloudflare::check_dns(app, &domain.name, &zone_id).await {
+        Ok(report) => {
+            domain.routing_enabled = report.routing_ok;
+            domain.sending_verified = report.sending_ok;
+            db::domains::save_domain(&db, &domain).await?;
+            if report.missing.is_empty() {
+                Ok(redirect_msg(
+                    "/domains",
+                    &format!("DNS OK for {} (routing + sending verified)", domain.name),
+                    true,
+                ))
+            } else {
+                Ok(redirect_msg(
+                    "/domains",
+                    &format!(
+                        "DNS missing for {}: {}",
+                        domain.name,
+                        report.missing.join(", ")
+                    ),
+                    false,
+                ))
+            }
+        }
+        Err(err) => Ok(redirect_msg("/domains", &err, false)),
     }
 }
