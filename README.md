@@ -102,7 +102,7 @@ npx wrangler secret put APP_SECRET                # openssl rand -hex 32
 npx wrangler deploy
 ```
 
-Deployed instance (Savage Apps account): **https://cf-secretemailalias.savage-apps.workers.dev** — production config is in `wrangler.production.toml` (D1 `secretemailalias`, R2 `secretemailalias-mail`, daily cron); `APP_SECRET` is set as a Worker secret. Complete Email Routing/Sending onboarding to enable inbound/outbound mail.
+Use your own Worker URL. Keep production configuration in an ignored local file or private deployment repository.
 
 Then complete the dashboard steps in [docs/cloudflare-setup.md](docs/cloudflare-setup.md): onboard the domain for **Email Routing** (catch-all rule → this Worker) and optionally **Email Sending** (for rewritten forwards, replies, PGP/MIME). Use a Worker Custom Domain over HTTPS so browser extensions accept the instance URL.
 
@@ -166,7 +166,7 @@ just deploy         # wrangler deploy
 ```
 
 - `.github/workflows/ci.yml` — format, clippy, tests, wasm check, local D1 migrations, worker-build, the Python smoke test, and the Playwright real-extension E2E on every push/PR.
-- `.github/workflows/deploy.yml` — gated by repository variable `DEPLOY_ENABLED=true`; uses `vars.D1_DATABASE_ID` (fills the placeholder in `wrangler.toml`), ensures the R2 bucket exists, applies remote D1 migrations, deploys. Secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
+- `examples/deploy.yml` (copy into a private workflow and adjust checkout before enabling) — gated by repository variable `DEPLOY_ENABLED=true`; uses `vars.D1_DATABASE_ID` (fills the placeholder in `wrangler.toml`), ensures the R2 bucket exists, applies remote D1 migrations, deploys. Secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
 - `.github/workflows/audit.yml` + `.github/dependabot.yml` — RustSec audit and weekly Cargo/GitHub Actions updates.
 - `scripts/smoke_test.py` starts a temporary `wrangler dev` with fresh D1/R2 persistence and asserts SimpleLogin (including mobile endpoints + numeric IDs), addy.io (including bulk + domain CRUD), Bitwarden SDK contracts, CORS, UI flows, PGP keys/contacts, inbound→forward→archive→inbox reading, auto-create regex, and TOTP MFA.
 - `tests/e2e/` drives the real SimpleLogin and addy.io browser extensions in Chromium with Playwright: custom server URL, login, custom/random alias creation, and server-side verification (requires `just fetch-extensions`; extensions and node_modules are gitignored under `.e2e/` and `tests/e2e/node_modules/`).
